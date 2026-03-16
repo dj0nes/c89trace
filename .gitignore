@@ -1,0 +1,7 @@
+test_trace
+test_trace.dSYM/
+*.o
+*.obj
+*.exe
+*.json
+!.clangd

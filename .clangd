@@ -1,0 +1,5 @@
+CompileFlags:
+  Add:
+    - -I.
+    - -Ivendor/Unity/src
+    - -std=c89

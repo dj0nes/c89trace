@@ -1,0 +1,316 @@
+/*
+ * test_trace.c — Unit tests for Chrome Trace Format profiler
+ *
+ * Build:
+ *   make test
+ */
+
+#include "unity.h"
+#include "c89trace.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
+/* Temp file path used by tests */
+static char s_tmp_path[256];
+
+/* Read entire file into a malloc'd string. Caller must free(). */
+static char *read_file(const char *path) {
+  FILE *f;
+  long len;
+  char *buf;
+  f = fopen(path, "rb");
+  if (!f) return NULL;
+  fseek(f, 0, SEEK_END);
+  len = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  buf = (char *)malloc((size_t)len + 1);
+  if (buf) {
+    fread(buf, 1, (size_t)len, f);
+    buf[len] = '\0';
+  }
+  fclose(f);
+  return buf;
+}
+
+/* Count occurrences of needle in haystack. */
+static int count_str(const char *haystack, const char *needle) {
+  int count = 0;
+  const char *p = haystack;
+  size_t nlen = strlen(needle);
+  while ((p = strstr(p, needle)) != NULL) {
+    count++;
+    p += nlen;
+  }
+  return count;
+}
+
+void setUp(void) {
+  /* Generate a unique temp path per test */
+#ifdef _WIN32
+  sprintf(s_tmp_path, "trace_test_%d.json", (int)GetTickCount());
+#else
+  sprintf(s_tmp_path, "/tmp/trace_test_%d.json", (int)getpid());
+#endif
+}
+
+void tearDown(void) {
+  /* Clean up temp file */
+  remove(s_tmp_path);
+}
+
+/* ------------------------------------------------------------------ */
+/* Tests                                                               */
+/* ------------------------------------------------------------------ */
+
+void test_init_creates_file(void) {
+  trace_init(s_tmp_path);
+  TEST_ASSERT_TRUE(trace_is_active());
+  trace_shutdown();
+  TEST_ASSERT_FALSE(trace_is_active());
+
+  /* File should exist and be valid JSON array */
+  {
+    char *data = read_file(s_tmp_path);
+    TEST_ASSERT_NOT_NULL(data);
+    TEST_ASSERT_EQUAL_CHAR('[', data[0]);
+    TEST_ASSERT_NOT_NULL(strstr(data, "]"));
+    free(data);
+  }
+}
+
+void test_double_init_ignored(void) {
+  trace_init(s_tmp_path);
+  trace_init(s_tmp_path); /* should be a no-op */
+  TEST_ASSERT_TRUE(trace_is_active());
+  trace_shutdown();
+  TEST_ASSERT_FALSE(trace_is_active());
+}
+
+void test_calls_when_inactive_are_safe(void) {
+  /* None of these should crash when tracing is not active */
+  trace_begin("test");
+  trace_end();
+  trace_counter("fps", 60.0);
+  trace_counter2("timing", "a", 1.0, "b", 2.0);
+  trace_set_process_name("test");
+  trace_set_thread_name("test");
+  trace_shutdown();
+  TEST_ASSERT_FALSE(trace_is_active());
+}
+
+void test_begin_end_produces_b_e_events(void) {
+  char *data;
+  trace_init(s_tmp_path);
+  trace_begin("outer");
+  trace_begin("inner");
+  trace_end();
+  trace_end();
+  trace_shutdown();
+
+  data = read_file(s_tmp_path);
+  TEST_ASSERT_NOT_NULL(data);
+
+  /* Should have B and E events */
+  TEST_ASSERT_EQUAL_INT(2, count_str(data, "\"ph\":\"B\""));
+  TEST_ASSERT_EQUAL_INT(2, count_str(data, "\"ph\":\"E\""));
+
+  /* Should have event names */
+  TEST_ASSERT_NOT_NULL(strstr(data, "\"name\":\"outer\""));
+  TEST_ASSERT_NOT_NULL(strstr(data, "\"name\":\"inner\""));
+
+  /* Should have pid and tid */
+  TEST_ASSERT_TRUE(count_str(data, "\"pid\":1") >= 4);
+  TEST_ASSERT_TRUE(count_str(data, "\"tid\":1") >= 4);
+
+  free(data);
+}
+
+void test_counter_produces_c_event(void) {
+  char *data;
+  trace_init(s_tmp_path);
+  trace_counter("FPS", 59.5);
+  trace_shutdown();
+
+  data = read_file(s_tmp_path);
+  TEST_ASSERT_NOT_NULL(data);
+
+  TEST_ASSERT_EQUAL_INT(1, count_str(data, "\"ph\":\"C\""));
+  TEST_ASSERT_NOT_NULL(strstr(data, "\"name\":\"FPS\""));
+  TEST_ASSERT_NOT_NULL(strstr(data, "59.50"));
+
+  free(data);
+}
+
+void test_counter2_produces_two_args(void) {
+  char *data;
+  trace_init(s_tmp_path);
+  trace_counter2("Frame Timing", "FPS", 30.0, "frame_ms", 33.3);
+  trace_shutdown();
+
+  data = read_file(s_tmp_path);
+  TEST_ASSERT_NOT_NULL(data);
+
+  TEST_ASSERT_NOT_NULL(strstr(data, "\"FPS\":30.00"));
+  TEST_ASSERT_NOT_NULL(strstr(data, "\"frame_ms\":33.30"));
+
+  free(data);
+}
+
+void test_metadata_events(void) {
+  char *data;
+  trace_init(s_tmp_path);
+  trace_set_process_name("MyApp");
+  trace_set_thread_name("MainThread");
+  trace_shutdown();
+
+  data = read_file(s_tmp_path);
+  TEST_ASSERT_NOT_NULL(data);
+
+  TEST_ASSERT_EQUAL_INT(2, count_str(data, "\"ph\":\"M\""));
+  TEST_ASSERT_NOT_NULL(strstr(data, "\"process_name\""));
+  TEST_ASSERT_NOT_NULL(strstr(data, "\"MyApp\""));
+  TEST_ASSERT_NOT_NULL(strstr(data, "\"thread_name\""));
+  TEST_ASSERT_NOT_NULL(strstr(data, "\"MainThread\""));
+
+  free(data);
+}
+
+void test_timestamps_are_monotonic(void) {
+  char *data;
+  const char *p;
+  double prev_ts, ts;
+  int count;
+
+  trace_init(s_tmp_path);
+  trace_begin("a");
+  trace_begin("b");
+  trace_end();
+  trace_begin("c");
+  trace_end();
+  trace_end();
+  trace_shutdown();
+
+  data = read_file(s_tmp_path);
+  TEST_ASSERT_NOT_NULL(data);
+
+  /* Extract all "ts": values and verify monotonic ordering */
+  prev_ts = -1.0;
+  count = 0;
+  p = data;
+  while ((p = strstr(p, "\"ts\":")) != NULL) {
+    p += 5; /* skip "ts": */
+    ts = atof(p);
+    TEST_ASSERT_TRUE_MESSAGE(ts >= prev_ts, "Timestamps must be monotonically non-decreasing");
+    prev_ts = ts;
+    count++;
+  }
+  TEST_ASSERT_TRUE(count >= 6); /* 3 begin + 3 end */
+
+  free(data);
+}
+
+void test_no_trailing_comma(void) {
+  char *data;
+  trace_init(s_tmp_path);
+  trace_begin("x");
+  trace_end();
+  trace_shutdown();
+
+  data = read_file(s_tmp_path);
+  TEST_ASSERT_NOT_NULL(data);
+
+  /* JSON must not have ",\n]" — that's invalid */
+  TEST_ASSERT_NULL(strstr(data, ",\n]"));
+  TEST_ASSERT_NULL(strstr(data, ",]"));
+
+  /* Must start with [ and end with ] */
+  TEST_ASSERT_EQUAL_CHAR('[', data[0]);
+  TEST_ASSERT_NOT_NULL(strstr(data, "]\n"));
+
+  free(data);
+}
+
+void test_empty_trace(void) {
+  char *data;
+  trace_init(s_tmp_path);
+  trace_shutdown();
+
+  data = read_file(s_tmp_path);
+  TEST_ASSERT_NOT_NULL(data);
+
+  /* Should be a valid empty JSON array */
+  TEST_ASSERT_NOT_NULL(strstr(data, "[\n"));
+  TEST_ASSERT_NOT_NULL(strstr(data, "]\n"));
+
+  free(data);
+}
+
+void test_timer_microsecond_precision(void) {
+  /* trace_now_us should return values in microseconds and advance */
+  double t1, t2;
+  volatile int i; /* prevent optimizer from eliding the loop */
+
+  t1 = trace_now_us();
+  /* Busy-wait a bit */
+  for (i = 0; i < 100000; i++) {}
+  t2 = trace_now_us();
+
+  TEST_ASSERT_TRUE_MESSAGE(t2 > t1, "Timer must advance");
+  TEST_ASSERT_TRUE_MESSAGE(t2 - t1 < 10000000.0, "Elapsed should be < 10 seconds");
+}
+
+void test_many_events_valid_json(void) {
+  char *data;
+  int i;
+
+  trace_init(s_tmp_path);
+  for (i = 0; i < 100; i++) {
+    trace_begin("frame");
+    trace_begin("work");
+    trace_end();
+    trace_end();
+    trace_counter("FPS", 60.0);
+  }
+  trace_shutdown();
+
+  data = read_file(s_tmp_path);
+  TEST_ASSERT_NOT_NULL(data);
+
+  /* 100 frames * (2 B + 2 E + 1 C) = 500 events */
+  TEST_ASSERT_EQUAL_INT(200, count_str(data, "\"ph\":\"B\""));
+  TEST_ASSERT_EQUAL_INT(200, count_str(data, "\"ph\":\"E\""));
+  TEST_ASSERT_EQUAL_INT(100, count_str(data, "\"ph\":\"C\""));
+
+  /* No trailing comma */
+  TEST_ASSERT_NULL(strstr(data, ",\n]"));
+
+  free(data);
+}
+
+/* ------------------------------------------------------------------ */
+/* Main                                                                */
+/* ------------------------------------------------------------------ */
+
+int main(void) {
+  UNITY_BEGIN();
+
+  RUN_TEST(test_init_creates_file);
+  RUN_TEST(test_double_init_ignored);
+  RUN_TEST(test_calls_when_inactive_are_safe);
+  RUN_TEST(test_begin_end_produces_b_e_events);
+  RUN_TEST(test_counter_produces_c_event);
+  RUN_TEST(test_counter2_produces_two_args);
+  RUN_TEST(test_metadata_events);
+  RUN_TEST(test_timestamps_are_monotonic);
+  RUN_TEST(test_no_trailing_comma);
+  RUN_TEST(test_empty_trace);
+  RUN_TEST(test_timer_microsecond_precision);
+  RUN_TEST(test_many_events_valid_json);
+
+  return UNITY_END();
+}

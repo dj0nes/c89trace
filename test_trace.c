@@ -68,10 +68,10 @@ void tearDown(void) {
 /* ------------------------------------------------------------------ */
 
 void test_init_creates_file(void) {
-  trace_init(s_tmp_path);
-  TEST_ASSERT_TRUE(trace_is_active());
-  trace_shutdown();
-  TEST_ASSERT_FALSE(trace_is_active());
+  c89trace_init(s_tmp_path);
+  TEST_ASSERT_TRUE(c89trace_is_active());
+  c89trace_shutdown();
+  TEST_ASSERT_FALSE(c89trace_is_active());
 
   /* File should exist and be valid JSON array */
   {
@@ -84,33 +84,33 @@ void test_init_creates_file(void) {
 }
 
 void test_double_init_ignored(void) {
-  trace_init(s_tmp_path);
-  trace_init(s_tmp_path); /* should be a no-op */
-  TEST_ASSERT_TRUE(trace_is_active());
-  trace_shutdown();
-  TEST_ASSERT_FALSE(trace_is_active());
+  c89trace_init(s_tmp_path);
+  c89trace_init(s_tmp_path); /* should be a no-op */
+  TEST_ASSERT_TRUE(c89trace_is_active());
+  c89trace_shutdown();
+  TEST_ASSERT_FALSE(c89trace_is_active());
 }
 
 void test_calls_when_inactive_are_safe(void) {
   /* None of these should crash when tracing is not active */
-  trace_begin("test");
-  trace_end();
-  trace_counter("fps", 60.0);
-  trace_counter2("timing", "a", 1.0, "b", 2.0);
-  trace_set_process_name("test");
-  trace_set_thread_name("test");
-  trace_shutdown();
-  TEST_ASSERT_FALSE(trace_is_active());
+  c89trace_begin("test");
+  c89trace_end();
+  c89trace_counter("fps", 60.0);
+  c89trace_counter2("timing", "a", 1.0, "b", 2.0);
+  c89trace_set_process_name("test");
+  c89trace_set_thread_name("test");
+  c89trace_shutdown();
+  TEST_ASSERT_FALSE(c89trace_is_active());
 }
 
 void test_begin_end_produces_b_e_events(void) {
   char *data;
-  trace_init(s_tmp_path);
-  trace_begin("outer");
-  trace_begin("inner");
-  trace_end();
-  trace_end();
-  trace_shutdown();
+  c89trace_init(s_tmp_path);
+  c89trace_begin("outer");
+  c89trace_begin("inner");
+  c89trace_end();
+  c89trace_end();
+  c89trace_shutdown();
 
   data = read_file(s_tmp_path);
   TEST_ASSERT_NOT_NULL(data);
@@ -132,15 +132,14 @@ void test_begin_end_produces_b_e_events(void) {
 
 void test_counter_produces_c_event(void) {
   char *data;
-  trace_init(s_tmp_path);
-  trace_counter("FPS", 59.5);
-  trace_shutdown();
+  c89trace_init(s_tmp_path);
+  c89trace_counter("FPS", 59.5);
+  c89trace_shutdown();
 
   data = read_file(s_tmp_path);
   TEST_ASSERT_NOT_NULL(data);
 
-  TEST_ASSERT_EQUAL_INT(1, count_str(data, "\"ph\":\"C\""));
-  TEST_ASSERT_NOT_NULL(strstr(data, "\"name\":\"FPS\""));
+  TEST_ASSERT_EQUAL_INT(1, count_str(data, "\"name\":\"FPS\""));
   TEST_ASSERT_NOT_NULL(strstr(data, "59.50"));
 
   free(data);
@@ -148,9 +147,9 @@ void test_counter_produces_c_event(void) {
 
 void test_counter2_produces_two_args(void) {
   char *data;
-  trace_init(s_tmp_path);
-  trace_counter2("Frame Timing", "FPS", 30.0, "frame_ms", 33.3);
-  trace_shutdown();
+  c89trace_init(s_tmp_path);
+  c89trace_counter2("Frame Timing", "FPS", 30.0, "frame_ms", 33.3);
+  c89trace_shutdown();
 
   data = read_file(s_tmp_path);
   TEST_ASSERT_NOT_NULL(data);
@@ -163,10 +162,10 @@ void test_counter2_produces_two_args(void) {
 
 void test_metadata_events(void) {
   char *data;
-  trace_init(s_tmp_path);
-  trace_set_process_name("MyApp");
-  trace_set_thread_name("MainThread");
-  trace_shutdown();
+  c89trace_init(s_tmp_path);
+  c89trace_set_process_name("MyApp");
+  c89trace_set_thread_name("MainThread");
+  c89trace_shutdown();
 
   data = read_file(s_tmp_path);
   TEST_ASSERT_NOT_NULL(data);
@@ -186,14 +185,14 @@ void test_timestamps_are_monotonic(void) {
   double prev_ts, ts;
   int count;
 
-  trace_init(s_tmp_path);
-  trace_begin("a");
-  trace_begin("b");
-  trace_end();
-  trace_begin("c");
-  trace_end();
-  trace_end();
-  trace_shutdown();
+  c89trace_init(s_tmp_path);
+  c89trace_begin("a");
+  c89trace_begin("b");
+  c89trace_end();
+  c89trace_begin("c");
+  c89trace_end();
+  c89trace_end();
+  c89trace_shutdown();
 
   data = read_file(s_tmp_path);
   TEST_ASSERT_NOT_NULL(data);
@@ -216,10 +215,10 @@ void test_timestamps_are_monotonic(void) {
 
 void test_no_trailing_comma(void) {
   char *data;
-  trace_init(s_tmp_path);
-  trace_begin("x");
-  trace_end();
-  trace_shutdown();
+  c89trace_init(s_tmp_path);
+  c89trace_begin("x");
+  c89trace_end();
+  c89trace_shutdown();
 
   data = read_file(s_tmp_path);
   TEST_ASSERT_NOT_NULL(data);
@@ -237,8 +236,8 @@ void test_no_trailing_comma(void) {
 
 void test_empty_trace(void) {
   char *data;
-  trace_init(s_tmp_path);
-  trace_shutdown();
+  c89trace_init(s_tmp_path);
+  c89trace_shutdown();
 
   data = read_file(s_tmp_path);
   TEST_ASSERT_NOT_NULL(data);
@@ -251,14 +250,14 @@ void test_empty_trace(void) {
 }
 
 void test_timer_microsecond_precision(void) {
-  /* trace_now_us should return values in microseconds and advance */
+  /* c89trace_now_us should return values in microseconds and advance */
   double t1, t2;
   volatile int i; /* prevent optimizer from eliding the loop */
 
-  t1 = trace_now_us();
+  t1 = c89trace_now_us();
   /* Busy-wait a bit */
   for (i = 0; i < 100000; i++) {}
-  t2 = trace_now_us();
+  t2 = c89trace_now_us();
 
   TEST_ASSERT_TRUE_MESSAGE(t2 > t1, "Timer must advance");
   TEST_ASSERT_TRUE_MESSAGE(t2 - t1 < 10000000.0, "Elapsed should be < 10 seconds");
@@ -268,23 +267,25 @@ void test_many_events_valid_json(void) {
   char *data;
   int i;
 
-  trace_init(s_tmp_path);
+  c89trace_init(s_tmp_path);
   for (i = 0; i < 100; i++) {
-    trace_begin("frame");
-    trace_begin("work");
-    trace_end();
-    trace_end();
-    trace_counter("FPS", 60.0);
+    c89trace_begin("frame");
+    c89trace_begin("work");
+    c89trace_end();
+    c89trace_end();
+    c89trace_counter("FPS", 60.0);
   }
-  trace_shutdown();
+  c89trace_shutdown();
 
   data = read_file(s_tmp_path);
   TEST_ASSERT_NOT_NULL(data);
 
-  /* 100 frames * (2 B + 2 E + 1 C) = 500 events */
+  /* 100 frames * (2 B + 2 E + 1 C) = 500 user events.
+   * Self-instrumentation adds extra C events (trace_write_us) in
+   * streaming mode, so count user counters by name instead. */
   TEST_ASSERT_EQUAL_INT(200, count_str(data, "\"ph\":\"B\""));
   TEST_ASSERT_EQUAL_INT(200, count_str(data, "\"ph\":\"E\""));
-  TEST_ASSERT_EQUAL_INT(100, count_str(data, "\"ph\":\"C\""));
+  TEST_ASSERT_EQUAL_INT(100, count_str(data, "\"name\":\"FPS\""));
 
   /* No trailing comma */
   TEST_ASSERT_NULL(strstr(data, ",\n]"));

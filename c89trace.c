@@ -1,13 +1,26 @@
 /*
  * c89trace.c — Chrome Trace Format profiler
  *
- * Streams JSON events directly to a FILE*. No buffering, no threading.
+ * Two modes:
+ *   Streaming — c89trace_init(path): writes JSON to disk as events occur.
+ *               Low memory, but filesystem flushes can stall the app.
+ *   Buffered  — c89trace_init_buffered(path, size): events accumulate in
+ *               a malloc'd buffer, written to disk at c89trace_shutdown().
+ *               Zero I/O during recording, but loses data on crash.
+ *
+ * Self-instrumentation: each event records how long its own I/O took
+ * (the fprintf or memcpy). Emitted as a "trace_write_us" counter track.
+ * In buffered mode this is near-zero; in streaming mode it shows the
+ * FAT32/NTFS flush spikes that cause stalls.
+ *
  * Platform timer is abstracted: define TRACE_CUSTOM_TIMER and provide
- * your own trace_now_us() to override.
+ * your own c89trace_now_us() to override.
  */
 
 #include "c89trace.h"
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 /* ------------------------------------------------------------------ */
 /* Platform timer                                                      */
@@ -24,16 +37,16 @@ static LARGE_INTEGER s_qpc_freq;
 static LARGE_INTEGER s_qpc_start;
 static int s_timer_ready = 0;
 
-static void timer_init(void) {
+static void c89trace_timer_init_(void) {
   QueryPerformanceFrequency(&s_qpc_freq);
   QueryPerformanceCounter(&s_qpc_start);
   s_timer_ready = 1;
 }
 
-double trace_now_us(void) {
+double c89trace_now_us(void) {
   LARGE_INTEGER now;
   if (!s_timer_ready)
-    timer_init();
+    c89trace_timer_init_();
   QueryPerformanceCounter(&now);
   return (double)(now.QuadPart - s_qpc_start.QuadPart) * 1000000.0
        / (double)s_qpc_freq.QuadPart;
@@ -46,130 +59,227 @@ double trace_now_us(void) {
 static struct timespec s_ts_start;
 static int s_timer_ready = 0;
 
-static void timer_init(void) {
+static void c89trace_timer_init_(void) {
   clock_gettime(CLOCK_MONOTONIC, &s_ts_start);
   s_timer_ready = 1;
 }
 
-double trace_now_us(void) {
+double c89trace_now_us(void) {
   struct timespec now;
   if (!s_timer_ready)
-    timer_init();
+    c89trace_timer_init_();
   clock_gettime(CLOCK_MONOTONIC, &now);
   return (double)(now.tv_sec - s_ts_start.tv_sec) * 1000000.0
        + (double)(now.tv_nsec - s_ts_start.tv_nsec) / 1000.0;
 }
 
 #else
-#error "trace.c: unsupported platform — define TRACE_CUSTOM_TIMER and provide trace_now_us()"
+#error "trace.c: unsupported platform — define TRACE_CUSTOM_TIMER and provide c89trace_now_us()"
 #endif
 
 #endif /* TRACE_CUSTOM_TIMER */
 
 /* ------------------------------------------------------------------ */
-/* JSON output                                                         */
+/* Output state                                                        */
 /* ------------------------------------------------------------------ */
 
 static FILE *s_fp = NULL;
 static int s_first_event = 1;
 
-static void trace_sep(void) {
-  if (s_first_event)
-    s_first_event = 0;
-  else if (s_fp)
-    fputs(",\n", s_fp);
+/* Buffered mode state */
+static char *s_buf = NULL;
+static size_t s_buf_size = 0;
+static size_t s_buf_used = 0;
+static const char *s_deferred_path = NULL;
+
+/* Format scratch buffer (single-threaded, so static is fine) */
+static char s_fmt[512];
+
+/* ------------------------------------------------------------------ */
+/* Common emit path                                                    */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Emit a pre-formatted JSON line. Handles separator, measures I/O cost,
+ * and appends a trace_write_us counter event (without recursing).
+ */
+static int s_in_emit = 0; /* prevent recursion from self-trace */
+
+static void c89trace_emit_(const char *json) {
+  double t0, t1, write_us;
+  size_t len;
+  int do_self_trace;
+
+  do_self_trace = !s_in_emit;
+  s_in_emit = 1;
+
+  if (s_buf) {
+    /* Buffered mode: memcpy into buffer */
+    len = strlen(json);
+    if (s_buf_used + len + 3 < s_buf_size) {
+      if (!s_first_event) {
+        memcpy(s_buf + s_buf_used, ",\n", 2);
+        s_buf_used += 2;
+      }
+      s_first_event = 0;
+      memcpy(s_buf + s_buf_used, json, len);
+      s_buf_used += len;
+    }
+    /* memcpy cost is negligible, skip self-trace in buffered mode */
+  } else if (s_fp) {
+    /* Streaming mode: fprintf to disk, measure I/O cost */
+    t0 = c89trace_now_us();
+
+    if (s_first_event)
+      s_first_event = 0;
+    else
+      fputs(",\n", s_fp);
+    fputs(json, s_fp);
+
+    t1 = c89trace_now_us();
+    write_us = t1 - t0;
+
+    /* Self-trace: emit I/O cost as a counter (non-recursive) */
+    if (do_self_trace && write_us > 0.0) {
+      sprintf(s_fmt,
+        "{\"ph\":\"C\",\"name\":\"trace_write_us\",\"ts\":%.0f,"
+        "\"pid\":1,\"tid\":1,\"args\":{\"us\":%.1f}}", t1, write_us);
+      c89trace_emit_(s_fmt);
+    }
+  }
+
+  if (do_self_trace)
+    s_in_emit = 0;
 }
 
-void trace_init(const char *json_path) {
-  if (s_fp)
+/* ------------------------------------------------------------------ */
+/* Init / shutdown                                                     */
+/* ------------------------------------------------------------------ */
+
+void c89trace_init(const char *json_path) {
+  if (s_fp || s_buf)
     return;
   s_fp = fopen(json_path, "w");
   if (!s_fp)
     return;
   s_first_event = 1;
   fputs("[\n", s_fp);
-  /* Reset timer baseline to trace start */
 #ifndef TRACE_CUSTOM_TIMER
-  timer_init();
+  c89trace_timer_init_();
 #endif
 }
 
-void trace_shutdown(void) {
-  if (!s_fp)
+void c89trace_init_buffered(const char *json_path, size_t buffer_size) {
+  if (s_fp || s_buf)
     return;
-  fputs("\n]\n", s_fp);
-  fclose(s_fp);
-  s_fp = NULL;
+  s_buf = (char *)malloc(buffer_size);
+  if (!s_buf)
+    return;
+  s_buf_size = buffer_size;
+  s_buf_used = 0;
+  s_deferred_path = json_path;
+  s_first_event = 1;
+  /* Opening bracket written into buffer */
+  memcpy(s_buf, "[\n", 2);
+  s_buf_used = 2;
+#ifndef TRACE_CUSTOM_TIMER
+  c89trace_timer_init_();
+#endif
 }
 
-void trace_begin(const char *name) {
+void c89trace_shutdown(void) {
+  if (s_buf) {
+    /* Buffered mode: write entire buffer to disk now */
+    FILE *fp = fopen(s_deferred_path, "wb");
+    if (fp) {
+      fwrite(s_buf, 1, s_buf_used, fp);
+      fputs("\n]\n", fp);
+      fclose(fp);
+    }
+    free(s_buf);
+    s_buf = NULL;
+    s_buf_size = 0;
+    s_buf_used = 0;
+    s_deferred_path = NULL;
+  } else if (s_fp) {
+    fputs("\n]\n", s_fp);
+    fclose(s_fp);
+    s_fp = NULL;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Event recording                                                     */
+/* ------------------------------------------------------------------ */
+
+void c89trace_begin(const char *name) {
   double ts;
-  if (!s_fp)
+  if (!s_fp && !s_buf)
     return;
-  ts = trace_now_us();
-  trace_sep();
-  fprintf(s_fp,
+  ts = c89trace_now_us();
+  sprintf(s_fmt,
     "{\"ph\":\"B\",\"name\":\"%s\",\"ts\":%.0f,\"pid\":1,\"tid\":1}",
     name, ts);
+  c89trace_emit_(s_fmt);
 }
 
-void trace_end(void) {
+void c89trace_end(void) {
   double ts;
-  if (!s_fp)
+  if (!s_fp && !s_buf)
     return;
-  ts = trace_now_us();
-  trace_sep();
-  fprintf(s_fp,
+  ts = c89trace_now_us();
+  sprintf(s_fmt,
     "{\"ph\":\"E\",\"ts\":%.0f,\"pid\":1,\"tid\":1}",
     ts);
+  c89trace_emit_(s_fmt);
 }
 
-void trace_counter(const char *name, double value) {
+void c89trace_counter(const char *name, double value) {
   double ts;
-  if (!s_fp)
+  if (!s_fp && !s_buf)
     return;
-  ts = trace_now_us();
-  trace_sep();
-  fprintf(s_fp,
+  ts = c89trace_now_us();
+  sprintf(s_fmt,
     "{\"ph\":\"C\",\"name\":\"%s\",\"ts\":%.0f,\"pid\":1,\"tid\":1,"
     "\"args\":{\"%s\":%.2f}}",
     name, ts, name, value);
+  c89trace_emit_(s_fmt);
 }
 
-void trace_counter2(const char *name,
+void c89trace_counter2(const char *name,
                     const char *key1, double val1,
                     const char *key2, double val2) {
   double ts;
-  if (!s_fp)
+  if (!s_fp && !s_buf)
     return;
-  ts = trace_now_us();
-  trace_sep();
-  fprintf(s_fp,
+  ts = c89trace_now_us();
+  sprintf(s_fmt,
     "{\"ph\":\"C\",\"name\":\"%s\",\"ts\":%.0f,\"pid\":1,\"tid\":1,"
     "\"args\":{\"%s\":%.2f,\"%s\":%.2f}}",
     name, ts, key1, val1, key2, val2);
+  c89trace_emit_(s_fmt);
 }
 
-void trace_set_process_name(const char *name) {
-  if (!s_fp)
+void c89trace_set_process_name(const char *name) {
+  if (!s_fp && !s_buf)
     return;
-  trace_sep();
-  fprintf(s_fp,
+  sprintf(s_fmt,
     "{\"ph\":\"M\",\"name\":\"process_name\",\"pid\":1,\"tid\":1,"
     "\"args\":{\"name\":\"%s\"}}",
     name);
+  c89trace_emit_(s_fmt);
 }
 
-void trace_set_thread_name(const char *name) {
-  if (!s_fp)
+void c89trace_set_thread_name(const char *name) {
+  if (!s_fp && !s_buf)
     return;
-  trace_sep();
-  fprintf(s_fp,
+  sprintf(s_fmt,
     "{\"ph\":\"M\",\"name\":\"thread_name\",\"pid\":1,\"tid\":1,"
     "\"args\":{\"name\":\"%s\"}}",
     name);
+  c89trace_emit_(s_fmt);
 }
 
-int trace_is_active(void) {
-  return s_fp != NULL;
+int c89trace_is_active(void) {
+  return s_fp != NULL || s_buf != NULL;
 }

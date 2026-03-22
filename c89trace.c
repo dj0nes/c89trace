@@ -33,6 +33,64 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+/*
+ * Use RDTSC for timestamps instead of QueryPerformanceCounter.
+ *
+ * On Win98 hardware, QPC reads the ACPI PM timer over the PCI bus:
+ * ~4000 ns per call. RDTSC reads the CPU cycle counter: ~10-20 cycles.
+ *
+ * We calibrate once at init (20 ms Sleep comparing RDTSC ticks to QPC
+ * ticks) to get cycles-per-microsecond, then use raw RDTSC for every
+ * subsequent timestamp. The 20 ms pause happens before recording starts
+ * so it does not appear in the trace.
+ *
+ * Caveats: RDTSC is only reliable on single-core, fixed-frequency CPUs.
+ * Win98 on Pentium II/III hardware with no frequency scaling is ideal.
+ * On multi-core or power-managed systems use TRACE_CUSTOM_TIMER instead.
+ */
+
+#if defined(__WATCOMC__)
+/* Watcom inline: emit the RDTSC opcode (0F 31), return EDX:EAX as __int64 */
+static unsigned __int64 c89trace_rdtsc_(void);
+#pragma aux c89trace_rdtsc_ = "db 0Fh, 31h" value [edx eax] modify exact [edx eax];
+#elif defined(_MSC_VER)
+#include <intrin.h>
+#define c89trace_rdtsc_() ((unsigned __int64)__rdtsc())
+#else
+/* Compiler doesn't support RDTSC inline — fall back to QPC */
+#define C89TRACE_QPC_FALLBACK
+#endif
+
+#ifndef C89TRACE_QPC_FALLBACK
+
+static double          s_cycles_per_us;
+static unsigned __int64 s_tsc_start;
+static int             s_timer_ready = 0;
+
+static void c89trace_timer_init_(void) {
+  LARGE_INTEGER qf, q0, q1;
+  unsigned __int64 t0, t1;
+  double elapsed_s;
+  QueryPerformanceFrequency(&qf);
+  QueryPerformanceCounter(&q0);
+  t0 = c89trace_rdtsc_();
+  Sleep(20);  /* 20 ms: short enough not to stall startup, accurate enough for tracing */
+  QueryPerformanceCounter(&q1);
+  t1 = c89trace_rdtsc_();
+  elapsed_s     = (double)(q1.QuadPart - q0.QuadPart) / (double)qf.QuadPart;
+  s_cycles_per_us = (double)(t1 - t0) / elapsed_s / 1000000.0;
+  s_tsc_start   = t0;
+  s_timer_ready = 1;
+}
+
+double c89trace_now_us(void) {
+  if (!s_timer_ready)
+    c89trace_timer_init_();
+  return (double)(c89trace_rdtsc_() - s_tsc_start) / s_cycles_per_us;
+}
+
+#else /* C89TRACE_QPC_FALLBACK */
+
 static LARGE_INTEGER s_qpc_freq;
 static LARGE_INTEGER s_qpc_start;
 static int s_timer_ready = 0;
@@ -51,6 +109,8 @@ double c89trace_now_us(void) {
   return (double)(now.QuadPart - s_qpc_start.QuadPart) * 1000000.0
        / (double)s_qpc_freq.QuadPart;
 }
+
+#endif /* C89TRACE_QPC_FALLBACK */
 
 #elif defined(__APPLE__) || defined(__linux__) || defined(__unix__)
 
@@ -142,8 +202,8 @@ static void c89trace_emit_(const char *json) {
     /* Self-trace: emit I/O cost as a counter (non-recursive) */
     if (do_self_trace && write_us > 0.0) {
       sprintf(s_fmt,
-        "{\"ph\":\"C\",\"name\":\"trace_write_us\",\"ts\":%.0f,"
-        "\"pid\":1,\"tid\":1,\"args\":{\"us\":%.1f}}", t1, write_us);
+        "{\"ph\":\"C\",\"name\":\"trace_write_us\",\"ts\":%lu,"
+        "\"pid\":1,\"tid\":1,\"args\":{\"us\":%.1f}}", (unsigned long)t1, write_us);
       c89trace_emit_(s_fmt);
     }
   }
@@ -213,34 +273,34 @@ void c89trace_shutdown(void) {
 /* ------------------------------------------------------------------ */
 
 void c89trace_begin(const char *name) {
-  double ts;
+  unsigned long ts;
   if (!s_fp && !s_buf)
     return;
-  ts = c89trace_now_us();
+  ts = (unsigned long)c89trace_now_us();
   sprintf(s_fmt,
-    "{\"ph\":\"B\",\"name\":\"%s\",\"ts\":%.0f,\"pid\":1,\"tid\":1}",
+    "{\"ph\":\"B\",\"name\":\"%s\",\"ts\":%lu,\"pid\":1,\"tid\":1}",
     name, ts);
   c89trace_emit_(s_fmt);
 }
 
 void c89trace_end(void) {
-  double ts;
+  unsigned long ts;
   if (!s_fp && !s_buf)
     return;
-  ts = c89trace_now_us();
+  ts = (unsigned long)c89trace_now_us();
   sprintf(s_fmt,
-    "{\"ph\":\"E\",\"ts\":%.0f,\"pid\":1,\"tid\":1}",
+    "{\"ph\":\"E\",\"ts\":%lu,\"pid\":1,\"tid\":1}",
     ts);
   c89trace_emit_(s_fmt);
 }
 
 void c89trace_counter(const char *name, double value) {
-  double ts;
+  unsigned long ts;
   if (!s_fp && !s_buf)
     return;
-  ts = c89trace_now_us();
+  ts = (unsigned long)c89trace_now_us();
   sprintf(s_fmt,
-    "{\"ph\":\"C\",\"name\":\"%s\",\"ts\":%.0f,\"pid\":1,\"tid\":1,"
+    "{\"ph\":\"C\",\"name\":\"%s\",\"ts\":%lu,\"pid\":1,\"tid\":1,"
     "\"args\":{\"%s\":%.2f}}",
     name, ts, name, value);
   c89trace_emit_(s_fmt);
@@ -249,12 +309,12 @@ void c89trace_counter(const char *name, double value) {
 void c89trace_counter2(const char *name,
                     const char *key1, double val1,
                     const char *key2, double val2) {
-  double ts;
+  unsigned long ts;
   if (!s_fp && !s_buf)
     return;
-  ts = c89trace_now_us();
+  ts = (unsigned long)c89trace_now_us();
   sprintf(s_fmt,
-    "{\"ph\":\"C\",\"name\":\"%s\",\"ts\":%.0f,\"pid\":1,\"tid\":1,"
+    "{\"ph\":\"C\",\"name\":\"%s\",\"ts\":%lu,\"pid\":1,\"tid\":1,"
     "\"args\":{\"%s\":%.2f,\"%s\":%.2f}}",
     name, ts, key1, val1, key2, val2);
   c89trace_emit_(s_fmt);
@@ -263,6 +323,7 @@ void c89trace_counter2(const char *name,
 void c89trace_set_process_name(const char *name) {
   if (!s_fp && !s_buf)
     return;
+  /* metadata events have no timestamp */
   sprintf(s_fmt,
     "{\"ph\":\"M\",\"name\":\"process_name\",\"pid\":1,\"tid\":1,"
     "\"args\":{\"name\":\"%s\"}}",
@@ -273,6 +334,7 @@ void c89trace_set_process_name(const char *name) {
 void c89trace_set_thread_name(const char *name) {
   if (!s_fp && !s_buf)
     return;
+  /* metadata events have no timestamp */
   sprintf(s_fmt,
     "{\"ph\":\"M\",\"name\":\"thread_name\",\"pid\":1,\"tid\":1,"
     "\"args\":{\"name\":\"%s\"}}",

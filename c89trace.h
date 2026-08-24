@@ -53,6 +53,11 @@ void c89trace_begin(const char *name);
 /* End the most recent duration event. */
 void c89trace_end(void);
 
+/* Limit emitted duration-event nesting. -1 (the default) is unlimited;
+ * 2 emits spans at logical depths 0 and 1. Configure before recording
+ * spans. Counters and metadata are never limited. */
+void c89trace_set_max_span_depth(int levels);
+
 /* Record a counter value (shows as a graph track in Perfetto). */
 void c89trace_counter(const char *name, double value);
 

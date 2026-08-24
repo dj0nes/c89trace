@@ -145,6 +145,8 @@ double c89trace_now_us(void) {
 
 static FILE *s_fp = NULL;
 static int s_first_event = 1;
+static int s_max_span_depth = -1;
+static int s_span_depth = 0;
 
 /* Buffered mode state */
 static char *s_buf = NULL;
@@ -219,6 +221,7 @@ static void c89trace_emit_(const char *json) {
 void c89trace_init(const char *json_path) {
   if (s_fp || s_buf)
     return;
+  s_span_depth = 0;
   s_fp = fopen(json_path, "w");
   if (!s_fp)
     return;
@@ -232,6 +235,7 @@ void c89trace_init(const char *json_path) {
 void c89trace_init_buffered(const char *json_path, size_t buffer_size) {
   if (s_fp || s_buf)
     return;
+  s_span_depth = 0;
   s_buf = (char *)malloc(buffer_size);
   if (!s_buf)
     return;
@@ -266,6 +270,7 @@ void c89trace_shutdown(void) {
     fclose(s_fp);
     s_fp = NULL;
   }
+  s_span_depth = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -276,6 +281,11 @@ void c89trace_begin(const char *name) {
   unsigned long ts;
   if (!s_fp && !s_buf)
     return;
+  if (s_max_span_depth >= 0 && s_span_depth >= s_max_span_depth) {
+    s_span_depth++;
+    return;
+  }
+  s_span_depth++;
   ts = (unsigned long)c89trace_now_us();
   sprintf(s_fmt,
     "{\"ph\":\"B\",\"name\":\"%s\",\"ts\":%lu,\"pid\":1,\"tid\":1}",
@@ -287,11 +297,22 @@ void c89trace_end(void) {
   unsigned long ts;
   if (!s_fp && !s_buf)
     return;
+  if (s_span_depth > 0) {
+    s_span_depth--;
+    if (s_max_span_depth >= 0 && s_span_depth >= s_max_span_depth)
+      return;
+  } else if (s_max_span_depth >= 0) {
+    return;
+  }
   ts = (unsigned long)c89trace_now_us();
   sprintf(s_fmt,
     "{\"ph\":\"E\",\"ts\":%lu,\"pid\":1,\"tid\":1}",
     ts);
   c89trace_emit_(s_fmt);
+}
+
+void c89trace_set_max_span_depth(int levels) {
+  s_max_span_depth = levels < -1 ? -1 : levels;
 }
 
 void c89trace_counter(const char *name, double value) {

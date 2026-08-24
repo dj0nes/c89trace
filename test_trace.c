@@ -293,6 +293,36 @@ void test_many_events_valid_json(void) {
   free(data);
 }
 
+void test_span_depth_limit_keeps_outer_spans_and_counters(void) {
+  char *data;
+
+  c89trace_set_max_span_depth(2);
+  c89trace_init(s_tmp_path);
+  c89trace_begin("frame");
+  c89trace_begin("render");
+  c89trace_begin("per_model");
+  c89trace_counter("inside_suppressed_span", 7.0);
+  c89trace_end();
+  c89trace_end();
+  c89trace_end();
+  c89trace_begin("after_suppressed_span");
+  c89trace_end();
+  c89trace_shutdown();
+
+  data = read_file(s_tmp_path);
+  TEST_ASSERT_NOT_NULL(data);
+  TEST_ASSERT_EQUAL_INT(3, count_str(data, "\"ph\":\"B\""));
+  TEST_ASSERT_EQUAL_INT(3, count_str(data, "\"ph\":\"E\""));
+  TEST_ASSERT_NOT_NULL(strstr(data, "\"name\":\"frame\""));
+  TEST_ASSERT_NOT_NULL(strstr(data, "\"name\":\"render\""));
+  TEST_ASSERT_NULL(strstr(data, "\"name\":\"per_model\""));
+  TEST_ASSERT_NOT_NULL(strstr(data, "\"name\":\"inside_suppressed_span\""));
+  TEST_ASSERT_NOT_NULL(strstr(data, "\"name\":\"after_suppressed_span\""));
+  free(data);
+
+  c89trace_set_max_span_depth(-1);
+}
+
 /* ------------------------------------------------------------------ */
 /* Main                                                                */
 /* ------------------------------------------------------------------ */
@@ -312,6 +342,7 @@ int main(void) {
   RUN_TEST(test_empty_trace);
   RUN_TEST(test_timer_microsecond_precision);
   RUN_TEST(test_many_events_valid_json);
+  RUN_TEST(test_span_depth_limit_keeps_outer_spans_and_counters);
 
   return UNITY_END();
 }

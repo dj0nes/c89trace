@@ -311,6 +311,33 @@ void c89trace_end(void) {
   c89trace_emit_(s_fmt);
 }
 
+/* Same event shape as c89trace_begin/c89trace_end, but ignores
+ * s_max_span_depth entirely and never touches s_span_depth. A curated
+ * span emitted this way is unaffected by however deep its real call
+ * site is, and does not change what the depth cap admits for ordinary
+ * spans opened while it is on the stack. */
+void c89trace_begin_shallow(const char *name) {
+  unsigned long ts;
+  if (!s_fp && !s_buf)
+    return;
+  ts = (unsigned long)c89trace_now_us();
+  sprintf(s_fmt,
+    "{\"ph\":\"B\",\"name\":\"%s\",\"ts\":%lu,\"pid\":1,\"tid\":1}",
+    name, ts);
+  c89trace_emit_(s_fmt);
+}
+
+void c89trace_end_shallow(void) {
+  unsigned long ts;
+  if (!s_fp && !s_buf)
+    return;
+  ts = (unsigned long)c89trace_now_us();
+  sprintf(s_fmt,
+    "{\"ph\":\"E\",\"ts\":%lu,\"pid\":1,\"tid\":1}",
+    ts);
+  c89trace_emit_(s_fmt);
+}
+
 void c89trace_set_max_span_depth(int levels) {
   s_max_span_depth = levels < -1 ? -1 : levels;
 }

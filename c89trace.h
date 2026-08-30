@@ -58,6 +58,19 @@ void c89trace_end(void);
  * spans. Counters and metadata are never limited. */
 void c89trace_set_max_span_depth(int levels);
 
+/* Begin/end a duration event that ignores c89trace_set_max_span_depth
+ * and does not itself count toward the nesting depth seen by ordinary
+ * c89trace_begin/c89trace_end calls made while it is open. Use this for
+ * a small, deliberately curated span that must stay visible regardless
+ * of how deep its call site sits in the ordinary nesting -- e.g. a
+ * named span many stack frames below a depth-limited "render" span --
+ * without raising the depth limit and thereby re-admitting every other
+ * span at that depth. Pair every begin_shallow with exactly one
+ * end_shallow; do not interleave with a call that changes the ordinary
+ * depth in a way that would leave the two mismatched. */
+void c89trace_begin_shallow(const char *name);
+void c89trace_end_shallow(void);
+
 /* Record a counter value (shows as a graph track in Perfetto). */
 void c89trace_counter(const char *name, double value);
 

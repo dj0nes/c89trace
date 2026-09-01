@@ -147,6 +147,7 @@ static FILE *s_fp = NULL;
 static int s_first_event = 1;
 static int s_max_span_depth = -1;
 static int s_span_depth = 0;
+static int s_frame_sampled = 1;
 
 /* Buffered mode state */
 static char *s_buf = NULL;
@@ -473,4 +474,19 @@ void c89trace_set_thread_name(const char *name) {
 
 int c89trace_is_active(void) {
   return s_fp != NULL || s_buf != NULL;
+}
+
+/* Deliberately does not gate c89trace_begin/end/counter/counter2 itself:
+ * this library has callers (e.g. mw2's net_client.c) that trace on their
+ * own enable flag, independent of per-frame render sampling, and gating
+ * every emission here would silently suppress those too. Callers that want
+ * their own emissions gated by this flag read it with c89trace_frame_
+ * sampled() -- see brender_2/drivers/rage_win's per-file ATI_TRACE_*
+ * macros for the motivating case. */
+void c89trace_set_frame_sampled(int sampled) {
+  s_frame_sampled = sampled ? 1 : 0;
+}
+
+int c89trace_frame_sampled(void) {
+  return s_frame_sampled;
 }

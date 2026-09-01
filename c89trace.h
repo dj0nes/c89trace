@@ -86,6 +86,21 @@ void c89trace_set_thread_name(const char *name);
 /* Returns 1 if tracing is active, 0 otherwise. */
 int c89trace_is_active(void);
 
+/* Shared per-frame sampling flag. Does NOT itself gate c89trace_begin/end/
+ * counter/counter2 -- some callers of this library (e.g. mw2's
+ * net_client.c) trace on their own independent enable flag and must not be
+ * silently suppressed by render-frame sampling. A caller that wants its own
+ * emissions to respect render-frame sampling reads c89trace_frame_sampled()
+ * and skips its own c89trace_* calls when it is 0 -- see brender_2/drivers/
+ * rage_win's per-file ATI_TRACE_* macros, the motivating case: those files
+ * call c89trace_begin/counter directly with no frame-aware wrapper of their
+ * own, which is why an ATI capture stayed full size under --trace-sample.
+ * Defaults to 1 (sampled) so a caller that never touches this is
+ * unaffected. Set once per frame by BrRenderTraceSetSampled, which forwards
+ * here. */
+void c89trace_set_frame_sampled(int sampled);
+int c89trace_frame_sampled(void);
+
 /* Buffered mode only. Returns the number of events discarded because the
  * buffer filled up. c89trace_shutdown() always writes this into the trace
  * as a "trace_dropped_events" counter event (even when it is zero), using

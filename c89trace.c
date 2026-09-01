@@ -303,6 +303,33 @@ static void c89trace_write_dropped_tail_(void) {
   }
 }
 
+/* Watcom's CRT (and the Win9x WriteFile beneath it) has been observed to
+ * corrupt a single fwrite() call once the byte count climbs past roughly
+ * 32-34MB: bytes up to that point land correctly, everything past it comes
+ * back as zero padding followed by unrelated memory on readback, with no
+ * error return from fwrite() to flag it. A 100-frame --trace-sample buffer
+ * (roughly 1MB/frame) crosses that line easily, so the single big fwrite()
+ * that used to sit here silently produced multi-hundred-MB files whose
+ * tail was garbage -- discovered via the 2026-09-01 ATI sampled-trace
+ * capture. Writing in bounded chunks, checking each fwrite()'s own return
+ * count rather than trusting the requested length, keeps every write
+ * inside whatever the real ceiling is and stops mid-buffer if the OS ever
+ * legitimately short-writes. */
+#define C89TRACE_WRITE_CHUNK_BYTES ((size_t)(1 * 1024 * 1024))
+
+static int c89trace_write_chunked_(FILE *fp, const char *buf, size_t len) {
+  size_t off = 0;
+  while (off < len) {
+    size_t want = len - off;
+    size_t chunk = want < C89TRACE_WRITE_CHUNK_BYTES ? want : C89TRACE_WRITE_CHUNK_BYTES;
+    size_t wrote = fwrite(buf + off, 1, chunk, fp);
+    if (wrote == 0)
+      return 0; /* short write / error: stop rather than silently drop the rest */
+    off += wrote;
+  }
+  return 1;
+}
+
 void c89trace_shutdown(void) {
   if (s_buf) {
     FILE *fp;
@@ -310,7 +337,7 @@ void c89trace_shutdown(void) {
     /* Buffered mode: write entire buffer to disk now */
     fp = fopen(s_deferred_path, "wb");
     if (fp) {
-      fwrite(s_buf, 1, s_buf_used, fp);
+      c89trace_write_chunked_(fp, s_buf, s_buf_used);
       fputs("\n]\n", fp);
       fclose(fp);
     }

@@ -86,6 +86,14 @@ void c89trace_set_thread_name(const char *name);
 /* Returns 1 if tracing is active, 0 otherwise. */
 int c89trace_is_active(void);
 
+/* Buffered mode only. Returns the number of events discarded because the
+ * buffer filled up. c89trace_shutdown() always writes this into the trace
+ * as a "trace_dropped_events" counter event (even when it is zero), using
+ * capacity reserved for exactly that purpose -- overflow never silently
+ * produces a trace that looks complete. Valid to call any time; reset to 0
+ * by c89trace_init/c89trace_init_buffered. */
+unsigned long c89trace_dropped_event_count(void);
+
 /* --- Timer backend (platform-specific) --------------------------------- */
 
 /* Returns elapsed microseconds since an arbitrary epoch.

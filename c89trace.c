@@ -154,6 +154,20 @@ static size_t s_buf_size = 0;
 static size_t s_buf_used = 0;
 static const char *s_deferred_path = NULL;
 
+/* Bytes held back from ordinary events so the dropped-event tally written
+ * at shutdown always has room, even when the buffer is already full. Sized
+ * generously above the longest possible tally event
+ * ({"ph":"C","name":"trace_dropped_events","ts":<20 digits>,"pid":1,"tid":1,
+ * "args":{"count":<20 digits>}}, well under 128 bytes) plus its leading
+ * ",\n". */
+#define C89TRACE_TAIL_RESERVE_BYTES 256
+
+/* Buffered mode only: count of events c89trace_emit_ discarded because the
+ * reserved-tail-adjusted buffer was full. c89trace_shutdown() writes this
+ * into the trace itself so a truncated capture announces itself instead of
+ * looking complete. */
+static unsigned long s_dropped_events = 0;
+
 /* Format scratch buffer (single-threaded, so static is fine) */
 static char s_fmt[512];
 
@@ -176,9 +190,12 @@ static void c89trace_emit_(const char *json) {
   s_in_emit = 1;
 
   if (s_buf) {
-    /* Buffered mode: memcpy into buffer */
+    /* Buffered mode: memcpy into buffer. Ordinary events are capped at
+     * s_buf_size minus the reserved tail, not s_buf_size itself, so the
+     * dropped-event tally c89trace_shutdown() writes always fits. */
     len = strlen(json);
-    if (s_buf_used + len + 3 < s_buf_size) {
+    if (s_buf_size > C89TRACE_TAIL_RESERVE_BYTES &&
+        s_buf_used + len + 3 < s_buf_size - C89TRACE_TAIL_RESERVE_BYTES) {
       if (!s_first_event) {
         memcpy(s_buf + s_buf_used, ",\n", 2);
         s_buf_used += 2;
@@ -186,6 +203,8 @@ static void c89trace_emit_(const char *json) {
       s_first_event = 0;
       memcpy(s_buf + s_buf_used, json, len);
       s_buf_used += len;
+    } else {
+      s_dropped_events++;
     }
     /* memcpy cost is negligible, skip self-trace in buffered mode */
   } else if (s_fp) {
@@ -222,6 +241,7 @@ void c89trace_init(const char *json_path) {
   if (s_fp || s_buf)
     return;
   s_span_depth = 0;
+  s_dropped_events = 0;
   s_fp = fopen(json_path, "w");
   if (!s_fp)
     return;
@@ -236,6 +256,7 @@ void c89trace_init_buffered(const char *json_path, size_t buffer_size) {
   if (s_fp || s_buf)
     return;
   s_span_depth = 0;
+  s_dropped_events = 0;
   s_buf = (char *)malloc(buffer_size);
   if (!s_buf)
     return;
@@ -251,10 +272,43 @@ void c89trace_init_buffered(const char *json_path, size_t buffer_size) {
 #endif
 }
 
+/* Buffered mode only: number of events discarded by c89trace_emit_ because
+ * the buffer (minus its reserved tail) was full. c89trace_shutdown() writes
+ * this into the trace as a counter event before the tally is reset by the
+ * next c89trace_init_buffered(). */
+unsigned long c89trace_dropped_event_count(void) {
+  return s_dropped_events;
+}
+
+/* Writes the dropped-event tally directly into the reserved tail rather
+ * than through c89trace_emit_: the ordinary path caps itself at
+ * s_buf_size minus the reserve precisely so this write always has room,
+ * and going through c89trace_emit_ here would let it be dropped by the
+ * same cap it exists to survive. Always written, even at zero, so its
+ * absence never has to be read as "nothing was dropped". */
+static void c89trace_write_dropped_tail_(void) {
+  char tail[C89TRACE_TAIL_RESERVE_BYTES];
+  int tail_len;
+  unsigned long ts;
+
+  ts = (unsigned long)c89trace_now_us();
+  tail_len = sprintf(tail,
+    "%s{\"ph\":\"C\",\"name\":\"trace_dropped_events\",\"ts\":%lu,"
+    "\"pid\":1,\"tid\":1,\"args\":{\"count\":%lu}}",
+    s_first_event ? "" : ",\n", ts, s_dropped_events);
+  if (tail_len > 0 && (size_t)tail_len < s_buf_size - s_buf_used) {
+    memcpy(s_buf + s_buf_used, tail, (size_t)tail_len);
+    s_buf_used += (size_t)tail_len;
+    s_first_event = 0;
+  }
+}
+
 void c89trace_shutdown(void) {
   if (s_buf) {
+    FILE *fp;
+    c89trace_write_dropped_tail_();
     /* Buffered mode: write entire buffer to disk now */
-    FILE *fp = fopen(s_deferred_path, "wb");
+    fp = fopen(s_deferred_path, "wb");
     if (fp) {
       fwrite(s_buf, 1, s_buf_used, fp);
       fputs("\n]\n", fp);

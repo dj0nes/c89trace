@@ -323,6 +323,29 @@ void test_span_depth_limit_keeps_outer_spans_and_counters(void) {
   c89trace_set_max_span_depth(-1);
 }
 
+/* The hand-rolled "%.2f" must print what printf prints, including the sign,
+ * zero, sub-unit and out-of-fast-path (large) values. */
+void test_counter_values_match_printf(void) {
+  static const double vals[] = { 0.0, 0.004, 0.12, 1.0, 7.0, 59.5, 99.99,
+                                 1234.567, 100000.25, -0.5, -12.34,
+                                 3.99999e6, 5.0e7, -5.0e7, 1.0e12 };
+  char expect[64];
+  char *data;
+  unsigned i;
+  c89trace_init(s_tmp_path);
+  for (i = 0; i < sizeof(vals) / sizeof(vals[0]); i++)
+    c89trace_counter("v", vals[i]);
+  c89trace_shutdown();
+
+  data = read_file(s_tmp_path);
+  TEST_ASSERT_NOT_NULL(data);
+  for (i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) {
+    sprintf(expect, "\"v\":%.2f}}", vals[i]);
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(data, expect), expect);
+  }
+  free(data);
+}
+
 /* ------------------------------------------------------------------ */
 /* Main                                                                */
 /* ------------------------------------------------------------------ */
@@ -343,6 +366,7 @@ int main(void) {
   RUN_TEST(test_timer_microsecond_precision);
   RUN_TEST(test_many_events_valid_json);
   RUN_TEST(test_span_depth_limit_keeps_outer_spans_and_counters);
+  RUN_TEST(test_counter_values_match_printf);
 
   return UNITY_END();
 }

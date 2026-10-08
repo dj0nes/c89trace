@@ -182,9 +182,14 @@ static char s_fmt[512];
  */
 static int s_in_emit = 0; /* prevent recursion from self-trace */
 
+static void c89trace_emit_len_(const char *json, size_t len);
+
 static void c89trace_emit_(const char *json) {
+  c89trace_emit_len_(json, strlen(json));
+}
+
+static void c89trace_emit_len_(const char *json, size_t len) {
   double t0, t1, write_us;
-  size_t len;
   int do_self_trace;
 
   do_self_trace = !s_in_emit;
@@ -194,7 +199,6 @@ static void c89trace_emit_(const char *json) {
     /* Buffered mode: memcpy into buffer. Ordinary events are capped at
      * s_buf_size minus the reserved tail, not s_buf_size itself, so the
      * dropped-event tally c89trace_shutdown() writes always fits. */
-    len = strlen(json);
     if (s_buf_size > C89TRACE_TAIL_RESERVE_BYTES &&
         s_buf_used + len + 3 < s_buf_size - C89TRACE_TAIL_RESERVE_BYTES) {
       if (!s_first_event) {
@@ -216,7 +220,7 @@ static void c89trace_emit_(const char *json) {
       s_first_event = 0;
     else
       fputs(",\n", s_fp);
-    fputs(json, s_fp);
+    fwrite(json, 1, len, s_fp);
 
     t1 = c89trace_now_us();
     write_us = t1 - t0;
@@ -359,6 +363,78 @@ void c89trace_shutdown(void) {
 /* Event recording                                                     */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* Event formatting                                                    */
+/* ------------------------------------------------------------------ */
+
+/* Hand-rolled formatting for the hot events. sprintf with %s/%lu/%.2f costs
+ * thousands of cycles per call on a 400 MHz Celeron under Open Watcom, which
+ * dominates the cost of recording an event; these write the same bytes
+ * straight into s_fmt. Names longer than C89TRACE_NAME_MAX are truncated. */
+#define C89TRACE_NAME_MAX 160
+
+static char *c89trace_put_(char *p, const char *s) {
+  while (*s)
+    *p++ = *s++;
+  return p;
+}
+
+static char *c89trace_put_name_(char *p, const char *s) {
+  const char *end = s + C89TRACE_NAME_MAX;
+  while (*s && s < end)
+    *p++ = *s++;
+  return p;
+}
+
+static char *c89trace_put_ulong_(char *p, unsigned long v) {
+  char t[12];
+  int n = 0;
+  do {
+    t[n++] = (char)('0' + (int)(v % 10UL));
+    v /= 10UL;
+  } while (v);
+  while (n)
+    *p++ = t[--n];
+  return p;
+}
+
+/* "%.2f" for |v| < 4e7 (hundredths fit in an unsigned long); outside that
+ * range, and for NaN, defers to sprintf. */
+static char *c89trace_put_fixed2_(char *p, double v) {
+  unsigned long h;
+  if (!(v > -4.0e7 && v < 4.0e7))
+    return p + sprintf(p, "%.2f", v);
+  if (v < 0.0) {
+    *p++ = '-';
+    v = -v;
+  }
+  h = (unsigned long)(v * 100.0 + 0.5);
+  p = c89trace_put_ulong_(p, h / 100UL);
+  *p++ = '.';
+  *p++ = (char)('0' + (int)((h % 100UL) / 10UL));
+  *p++ = (char)('0' + (int)(h % 10UL));
+  return p;
+}
+
+static void c89trace_emit_span_(const char *name, unsigned long ts) {
+  char *p = s_fmt;
+  p = c89trace_put_(p, "{\"ph\":\"B\",\"name\":\"");
+  p = c89trace_put_name_(p, name);
+  p = c89trace_put_(p, "\",\"ts\":");
+  p = c89trace_put_ulong_(p, ts);
+  p = c89trace_put_(p, ",\"pid\":1,\"tid\":1}");
+  c89trace_emit_len_(s_fmt, (size_t)(p - s_fmt));
+}
+
+static void c89trace_emit_span_end_(unsigned long ts) {
+  char *p = s_fmt;
+  p = c89trace_put_(p, "{\"ph\":\"E\",\"ts\":");
+  p = c89trace_put_ulong_(p, ts);
+  p = c89trace_put_(p, ",\"pid\":1,\"tid\":1}");
+  c89trace_emit_len_(s_fmt, (size_t)(p - s_fmt));
+}
+
+
 void c89trace_begin(const char *name) {
   unsigned long ts;
   if (!s_fp && !s_buf)
@@ -369,10 +445,7 @@ void c89trace_begin(const char *name) {
   }
   s_span_depth++;
   ts = (unsigned long)c89trace_now_us();
-  sprintf(s_fmt,
-    "{\"ph\":\"B\",\"name\":\"%s\",\"ts\":%lu,\"pid\":1,\"tid\":1}",
-    name, ts);
-  c89trace_emit_(s_fmt);
+  c89trace_emit_span_(name, ts);
 }
 
 void c89trace_end(void) {
@@ -387,10 +460,7 @@ void c89trace_end(void) {
     return;
   }
   ts = (unsigned long)c89trace_now_us();
-  sprintf(s_fmt,
-    "{\"ph\":\"E\",\"ts\":%lu,\"pid\":1,\"tid\":1}",
-    ts);
-  c89trace_emit_(s_fmt);
+  c89trace_emit_span_end_(ts);
 }
 
 /* Same event shape as c89trace_begin/c89trace_end, but ignores
@@ -403,10 +473,7 @@ void c89trace_begin_shallow(const char *name) {
   if (!s_fp && !s_buf)
     return;
   ts = (unsigned long)c89trace_now_us();
-  sprintf(s_fmt,
-    "{\"ph\":\"B\",\"name\":\"%s\",\"ts\":%lu,\"pid\":1,\"tid\":1}",
-    name, ts);
-  c89trace_emit_(s_fmt);
+  c89trace_emit_span_(name, ts);
 }
 
 void c89trace_end_shallow(void) {
@@ -414,10 +481,7 @@ void c89trace_end_shallow(void) {
   if (!s_fp && !s_buf)
     return;
   ts = (unsigned long)c89trace_now_us();
-  sprintf(s_fmt,
-    "{\"ph\":\"E\",\"ts\":%lu,\"pid\":1,\"tid\":1}",
-    ts);
-  c89trace_emit_(s_fmt);
+  c89trace_emit_span_end_(ts);
 }
 
 void c89trace_set_max_span_depth(int levels) {
@@ -429,11 +493,19 @@ void c89trace_counter(const char *name, double value) {
   if (!s_fp && !s_buf)
     return;
   ts = (unsigned long)c89trace_now_us();
-  sprintf(s_fmt,
-    "{\"ph\":\"C\",\"name\":\"%s\",\"ts\":%lu,\"pid\":1,\"tid\":1,"
-    "\"args\":{\"%s\":%.2f}}",
-    name, ts, name, value);
-  c89trace_emit_(s_fmt);
+  {
+    char *p = s_fmt;
+    p = c89trace_put_(p, "{\"ph\":\"C\",\"name\":\"");
+    p = c89trace_put_name_(p, name);
+    p = c89trace_put_(p, "\",\"ts\":");
+    p = c89trace_put_ulong_(p, ts);
+    p = c89trace_put_(p, ",\"pid\":1,\"tid\":1,\"args\":{\"");
+    p = c89trace_put_name_(p, name);
+    p = c89trace_put_(p, "\":");
+    p = c89trace_put_fixed2_(p, value);
+    p = c89trace_put_(p, "}}");
+    c89trace_emit_len_(s_fmt, (size_t)(p - s_fmt));
+  }
 }
 
 void c89trace_counter2(const char *name,
@@ -443,11 +515,23 @@ void c89trace_counter2(const char *name,
   if (!s_fp && !s_buf)
     return;
   ts = (unsigned long)c89trace_now_us();
-  sprintf(s_fmt,
-    "{\"ph\":\"C\",\"name\":\"%s\",\"ts\":%lu,\"pid\":1,\"tid\":1,"
-    "\"args\":{\"%s\":%.2f,\"%s\":%.2f}}",
-    name, ts, key1, val1, key2, val2);
-  c89trace_emit_(s_fmt);
+  {
+    char *p = s_fmt;
+    p = c89trace_put_(p, "{\"ph\":\"C\",\"name\":\"");
+    p = c89trace_put_name_(p, name);
+    p = c89trace_put_(p, "\",\"ts\":");
+    p = c89trace_put_ulong_(p, ts);
+    p = c89trace_put_(p, ",\"pid\":1,\"tid\":1,\"args\":{\"");
+    p = c89trace_put_name_(p, key1);
+    p = c89trace_put_(p, "\":");
+    p = c89trace_put_fixed2_(p, val1);
+    p = c89trace_put_(p, ",\"");
+    p = c89trace_put_name_(p, key2);
+    p = c89trace_put_(p, "\":");
+    p = c89trace_put_fixed2_(p, val2);
+    p = c89trace_put_(p, "}}");
+    c89trace_emit_len_(s_fmt, (size_t)(p - s_fmt));
+  }
 }
 
 void c89trace_set_process_name(const char *name) {
